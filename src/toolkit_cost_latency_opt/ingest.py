@@ -245,12 +245,28 @@ def _litellm_records(docs: Iterable[Any]) -> Iterator[Any]:
             yield doc
 
 
+def _ignored_litellm_record(rec: dict[str, Any]) -> str | None:
+    """Why a LiteLLM record is not a model call to price, or None when it is one.
+
+    A hit in LiteLLM's own response cache repeats the cached response's token counts, but
+    no provider was called and LiteLLM logs it at zero cost. ``cache_hit`` is a string
+    column in spend logs (``"True"``) and a boolean in the logging payload.
+    """
+    if rec.get("cache_hit") in (True, "True", "true"):
+        return "litellm_cache_hit"
+    return None
+
+
 def _ingest_litellm_spendlogs(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
     for rec in _litellm_records(docs):
         result.records += 1
         if not isinstance(rec, dict):
             result.skip("not_an_object")
+            continue
+        ignored = _ignored_litellm_record(rec)
+        if ignored is not None:
+            result.ignore(ignored)
             continue
         metadata = _dict(rec.get("metadata"))
         start = parse_timestamp(rec.get("startTime"))
@@ -284,6 +300,10 @@ def _ingest_litellm_payload(docs: list[Any], tier_from: str | None) -> IngestRes
         result.records += 1
         if not isinstance(rec, dict):
             result.skip("not_an_object")
+            continue
+        ignored = _ignored_litellm_record(rec)
+        if ignored is not None:
+            result.ignore(ignored)
             continue
         metadata = _dict(rec.get("metadata"))
         usage_meta = metadata if metadata.get("usage_object") else _dict(rec.get("hidden_params"))

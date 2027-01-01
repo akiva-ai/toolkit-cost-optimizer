@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- `ingest` ignores hits in LiteLLM's own response cache (`cache_hit` true) and
+  counts them as `litellm_cache_hit`. They repeat the cached response's token
+  counts at zero spend, so `simulate` and `route` priced provider calls that
+  never happened and overstated both the baseline and the savings. Re-ingest
+  LiteLLM logs that contain cache hits; `summarize` no longer counts them as
+  requests either.
+
 ## 1.0.0 - 2026-10-02
 
 First release on PyPI.

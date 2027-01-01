@@ -128,6 +128,54 @@ class TestLiteLLMPayload:
         assert failed["tokens_in"] == 50
 
 
+def _spend_log(**fields: Any) -> dict[str, Any]:
+    return {
+        "request_id": "chatcmpl-1",
+        "call_type": "acompletion",
+        "spend": 0.0175,
+        "prompt_tokens": 1000,
+        "completion_tokens": 500,
+        "startTime": "2026-09-25T10:00:00Z",
+        "endTime": "2026-09-25T10:00:01Z",
+        "model": "claude-opus-5",
+        "metadata": {},
+        "cache_hit": "False",
+        "status": "success",
+        **fields,
+    }
+
+
+class TestLiteLLMRecordsThatAreNotModelCalls:
+    """LiteLLM also logs records that no model generated tokens for; they have no LLM cost."""
+
+    def test_response_cache_hits_are_not_priced(self, tmp_path: Path, capsys: CapSys) -> None:
+        # LiteLLM logs the cached response's token counts again, with spend 0.0.
+        hits = [
+            _spend_log(request_id=f"chatcmpl-1_cache_hit{i}", spend=0.0, cache_hit="True")
+            for i in range(9)
+        ]
+        src, rows = tmp_path / "logs.json", tmp_path / "rows.jsonl"
+        src.write_text(json.dumps([_spend_log(), *hits]), encoding="utf-8")
+        code = main(
+            ["ingest", "--format", "litellm-spendlogs", "--input", str(src), "--rows", str(rows)]
+        )
+        summary = envelope(capsys.readouterr().out)["predicate"]["summary"]
+        assert code == EXIT_SUCCESS
+        assert summary["ignored_reasons"] == {"litellm_cache_hit": 9}
+
+        policy = tmp_path / "policy.json"
+        policy.write_text(json.dumps({"default_model": "claude-opus-5"}), encoding="utf-8")
+        assert main(["simulate", "--input", str(rows), "--policy", str(policy)]) == EXIT_SUCCESS
+        out = envelope(capsys.readouterr().out)["predicate"]["summary"]
+        assert out["total_cost_usd"] == out["logged_cost_usd"] == 0.0175
+
+    def test_payload_cache_hit_is_a_json_bool(self) -> None:
+        rec = {"model": "m", "startTime": 1.0, "prompt_tokens": 1, "completion_tokens": 1}
+        result = ingest("litellm-payload", [{**rec, "cache_hit": True}, {**rec, "cache_hit": None}])
+        assert result.ignored == {"litellm_cache_hit": 1}
+        assert len(result.rows) == 1
+
+
 class TestOtel:
     def test_rows(self, tmp_path: Path, capsys: CapSys) -> None:
         code, pred, rows = _run(
