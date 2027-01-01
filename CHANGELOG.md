@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+### Changed
+
+- The built-in price table is dated 2027-01-01 and covers 53 models. New: Claude Fable 5.2,
+  Opus 5.6, 4.7, 4.6 and 4.5, Sonnet 5.6 and 5.5 and Haiku 5.5; GPT-6.3 Astra, GPT-6.2 Sol and
+  GPT-6.1 Terra; Gemini 4, Helium, 3.6 Flash, 3.1 Flash-Lite and 3 Flash Preview. Changed:
+  `gpt-5.6-sol` is back at its list price ($5 in, $30 out) and `gemini-3.8-flash` doubled on
+  January 1, 2027 ($1.50 in, $7.50 out), so `simulate` and `route` give higher costs for both.
+
+### Fixed
+
+- `ingest` ignores hits in LiteLLM's own response cache (`cache_hit` true) and
+  counts them as `litellm_cache_hit`. They repeat the cached response's token
+  counts at zero spend, so `simulate` and `route` priced provider calls that
+  never happened and overstated both the baseline and the savings. Re-ingest
+  LiteLLM logs that contain cache hits; `summarize` no longer counts them as
+  requests either.
+- `ingest` ignores LiteLLM records that are not text generation (embeddings,
+  rerank, images, audio, moderation, search; counted as `call_type:NAME`) and
+  skips finished batches (`batch_pricing_not_modeled`, exit 4). `simulate` and
+  `route` priced embedding and whole-batch tokens as standard chat requests.
+- `ingest --format litellm-payload` reads Anthropic cache writes from
+  `usage_object.cache_creation_input_tokens` when the prompt details do not
+  have them (LiteLLM 1.72, for example). The writes were dropped and priced as
+  plain input.
+- `ingest` for `openai-usage` and `anthropic-usage` skips input that is not a
+  usage report (`not_a_usage_bucket`) and OpenAI results with tokens but no
+  request count (`missing_request_count`), and exits 4. An API error body or
+  the wrong file used to pass with zero rows. A JSON array of report pages,
+  which also produced zero rows, is now read.
+- `ingest --format otel` writes one row per model call. A span exported twice
+  and a second span for the same response in one trace (a framework span
+  around an SDK span) were each counted and priced again; the most
+  complete span is now kept and the others are ignored as `duplicate_span` and
+  `duplicate_response`.
+- Reports on stdout are UTF-8 with a plain newline on every platform, as
+  documented. With output redirected on Windows, a model or tier name outside
+  cp1252 failed the command (exit 2), and other reports differed in bytes from
+  the `--out` file.
+- `ingest` reads a `.json` file that holds one document per line, which is what
+  the OpenTelemetry Collector file exporter writes to a `.json` path. It failed
+  with `Extra data`.
+
 ## 1.0.0 - 2026-10-02
 
 First release on PyPI.

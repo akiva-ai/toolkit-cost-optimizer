@@ -37,7 +37,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +50,24 @@ FORMATS = ("litellm-spendlogs", "litellm-payload", "otel", "openai-usage", "anth
 
 # gen_ai.operation.name values that are a model inference call (priced per token).
 INFERENCE_OPERATIONS = frozenset({"chat", "text_completion", "generate_content"})
+
+# LiteLLM call types (``CallTypes`` in litellm/types/utils.py, without the async ``a``
+# prefix) that are not text generation, so a chat model could not have served them.
+LITELLM_NON_GENERATION_CALLS = frozenset(
+    {
+        "embedding",
+        "image_generation",
+        "image_edit",
+        "moderation",
+        "transcription",
+        "speech",
+        "rerank",
+        "search",
+        "vector_store_search",
+    }
+)
+# A finished batch is logged under these with the token counts of the whole batch.
+LITELLM_BATCH_CALLS = frozenset({"retrieve_batch", "aretrieve_batch"})
 
 # OTLP status code ERROR (opentelemetry-proto trace.proto: STATUS_CODE_ERROR = 2).
 OTLP_STATUS_ERROR = 2
@@ -72,10 +90,17 @@ class IngestResult:
 
 
 def load_documents(path: Path) -> list[Any]:
-    """A ``.jsonl`` file is one document per line; a ``.json`` file is one document."""
+    """A ``.jsonl`` file is one document per line; a ``.json`` file is one document, or one
+    per line when more follows the first (as the Collector's file exporter writes it)."""
     if path.suffix.lower() == ".jsonl":
         return list(_read_jsonl_values(path))
-    return [read_json(path)]
+    try:
+        return [read_json(path)]
+    except ValueError as e:
+        cause = e.__cause__
+        if isinstance(cause, json.JSONDecodeError) and cause.msg == "Extra data":
+            return list(_read_jsonl_values(path))
+        raise
 
 
 def _read_jsonl_values(path: Path) -> Iterator[Any]:
@@ -163,20 +188,31 @@ def parse_timestamp(value: Any) -> float | None:
 
 def _finish(result: IngestResult, source: str, row: dict[str, Any]) -> None:
     """Drop absent values, validate against the v2 schema, and keep or skip the row."""
+    _keep_or_skip(result, _clean_row(source, row))
+
+
+def _clean_row(source: str, row: dict[str, Any]) -> dict[str, Any]:
     clean: dict[str, Any] = {"schema_version": 2, "source": source}
     clean.update({k: v for k, v in row.items() if v is not None})
+    return clean
+
+
+def _row_problem(clean: dict[str, Any]) -> str | None:
+    """Why a cleaned row cannot be kept, or None."""
     if "model" not in clean:
-        result.skip("missing_model")
-        return
+        return "missing_model"
     if "created_ts" not in clean:
-        result.skip("missing_timestamp")
-        return
+        return "missing_timestamp"
     issues = validate_inference_event(clean)
-    if issues:
-        first = issues[0]
-        result.skip(f"invalid_row:{first.field}:{first.message}")
-        return
-    result.rows.append(clean)
+    return f"invalid_row:{issues[0].field}:{issues[0].message}" if issues else None
+
+
+def _keep_or_skip(result: IngestResult, clean: dict[str, Any]) -> None:
+    problem = _row_problem(clean)
+    if problem:
+        result.skip(problem)
+    else:
+        result.rows.append(clean)
 
 
 # ---------------------------------------------------------------------------
@@ -193,8 +229,10 @@ def _litellm_usage(metadata: dict[str, Any]) -> dict[str, int | None]:
     ``prompt_tokens_details.cached_tokens``, cache writes
     ``prompt_tokens_details.cache_write_tokens`` / ``cache_creation_tokens`` with a
     ``cache_creation_token_details.ephemeral_1h_input_tokens`` split, and reasoning is
-    ``completion_tokens_details.reasoning_tokens``. Spend logs also copy the cache
-    counts into ``metadata.additional_usage_values``.
+    ``completion_tokens_details.reasoning_tokens``. Releases whose prompt details have no
+    cache-write field (1.72, for example) report Anthropic cache writes only as the usage
+    object's own ``cache_creation_input_tokens``. Spend logs also copy the cache counts
+    into ``metadata.additional_usage_values``.
     """
     extra = _dict(metadata.get("additional_usage_values"))
     usage = _dict(metadata.get("usage_object"))
@@ -205,12 +243,15 @@ def _litellm_usage(metadata: dict[str, Any]) -> dict[str, int | None]:
     creation = _dict(prompt.get("cache_creation_token_details"))
     return {
         "tokens_cache_read": _first_int(
-            extra.get("cache_read_input_tokens"), prompt.get("cached_tokens")
+            extra.get("cache_read_input_tokens"),
+            prompt.get("cached_tokens"),
+            usage.get("cache_read_input_tokens"),
         ),
         "tokens_cache_write": _first_int(
             extra.get("cache_creation_input_tokens"),
             prompt.get("cache_write_tokens"),
             prompt.get("cache_creation_tokens"),
+            usage.get("cache_creation_input_tokens"),
         ),
         "tokens_cache_write_1h": _int(creation.get("ephemeral_1h_input_tokens")) or None,
         "tokens_reasoning": _int(completion.get("reasoning_tokens")),
@@ -245,12 +286,38 @@ def _litellm_records(docs: Iterable[Any]) -> Iterator[Any]:
             yield doc
 
 
+def _is_litellm_model_call(result: IngestResult, rec: dict[str, Any]) -> bool:
+    """False, with the reason counted, for a LiteLLM record that cannot be priced per token.
+
+    A hit in LiteLLM's own response cache repeats the cached response's token counts, but
+    no provider was called and LiteLLM logs it at zero cost. ``cache_hit`` is a string
+    column in spend logs (``"True"``) and a boolean in the logging payload.
+    """
+    call_type = rec.get("call_type")
+    if rec.get("cache_hit") in (True, "True", "true"):
+        result.ignore("litellm_cache_hit")
+    elif not isinstance(call_type, str):
+        return True
+    elif call_type.removeprefix("a") in LITELLM_NON_GENERATION_CALLS:
+        result.ignore(f"call_type:{call_type}")
+    elif call_type in LITELLM_BATCH_CALLS:
+        if _int(rec.get("prompt_tokens")) or _int(rec.get("completion_tokens")):
+            result.skip("batch_pricing_not_modeled")
+        else:
+            result.ignore(f"call_type:{call_type}")  # a status poll
+    else:
+        return True
+    return False
+
+
 def _ingest_litellm_spendlogs(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
     for rec in _litellm_records(docs):
         result.records += 1
         if not isinstance(rec, dict):
             result.skip("not_an_object")
+            continue
+        if not _is_litellm_model_call(result, rec):
             continue
         metadata = _dict(rec.get("metadata"))
         start = parse_timestamp(rec.get("startTime"))
@@ -284,6 +351,8 @@ def _ingest_litellm_payload(docs: list[Any], tier_from: str | None) -> IngestRes
         result.records += 1
         if not isinstance(rec, dict):
             result.skip("not_an_object")
+            continue
+        if not _is_litellm_model_call(result, rec):
             continue
         metadata = _dict(rec.get("metadata"))
         usage_meta = metadata if metadata.get("usage_object") else _dict(rec.get("hidden_params"))
@@ -337,8 +406,24 @@ def _attributes(items: Any) -> dict[str, Any]:
     return out
 
 
+@dataclass
+class _ModelCall:
+    """The row of one inference span, and the keys that a repeat of it would share."""
+
+    row: dict[str, Any]
+    span_key: tuple[str, str] | None
+    response_key: tuple[str, str] | None
+
+    def completeness(self) -> tuple[bool, int, int]:
+        """Usable rows first, then input and output tokens, then the finer token counts."""
+        tokens = [k for k in self.row if k.startswith("tokens_")]
+        priced = len({"tokens_in", "tokens_out"} & set(tokens))
+        return _row_problem(self.row) is None, priced, len(tokens)
+
+
 def _ingest_otel(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
+    calls: list[_ModelCall] = []
     for doc in docs:
         if not isinstance(doc, dict) or not isinstance(doc.get("resourceSpans"), list):
             result.records += 1
@@ -349,24 +434,59 @@ def _ingest_otel(docs: list[Any], tier_from: str | None) -> IngestResult:
             for ss in _list(_dict(rs).get("scopeSpans")):
                 for span in _list(_dict(ss).get("spans")):
                     result.records += 1
-                    _otel_span(result, _dict(span), resource_attrs, tier_from)
+                    call = _otel_call(result, _dict(span), resource_attrs, tier_from)
+                    if call is not None:
+                        calls.append(call)
+    # The same span can be exported twice (retries, two pipelines into one file), and nested
+    # instrumentations (a framework around an SDK) write two spans for one model response.
+    calls = _without_repeats(result, calls, "duplicate_span", lambda c: c.span_key)
+    calls = _without_repeats(result, calls, "duplicate_response", lambda c: c.response_key)
+    for call in calls:
+        _keep_or_skip(result, call.row)
     return result
 
 
-def _otel_span(
+def _without_repeats(
+    result: IngestResult,
+    calls: list[_ModelCall],
+    reason: str,
+    key_of: Callable[[_ModelCall], tuple[str, str] | None],
+) -> list[_ModelCall]:
+    """Of the calls that share a key keep the most complete one, and count the others.
+
+    Which span comes first in a file says nothing about which one has the usage. Calls
+    without a key are all kept.
+    """
+    best: dict[tuple[str, str], _ModelCall] = {}
+    for call in calls:
+        key = key_of(call)
+        if key is None:
+            continue
+        if key not in best:
+            best[key] = call
+            continue
+        result.ignore(reason)
+        if call.completeness() > best[key].completeness():
+            best[key] = call
+    return [c for c in calls if (key := key_of(c)) is None or best[key] is c]
+
+
+def _otel_call(
     result: IngestResult,
     span: dict[str, Any],
     resource_attrs: dict[str, Any],
     tier_from: str | None,
-) -> None:
+) -> _ModelCall | None:
     attrs = _attributes(span.get("attributes"))
     operation = attrs.get("gen_ai.operation.name")
     if operation is None:
         result.ignore("not_a_genai_span")
-        return
+        return None
     if operation not in INFERENCE_OPERATIONS:
         result.ignore(f"operation:{operation}")
-        return
+        return None
+    trace_id, span_id = _text(span.get("traceId")), _text(span.get("spanId"))
+    response_id = _text(attrs.get("gen_ai.response.id"))
     start_ns = _int(span.get("startTimeUnixNano"))
     end_ns = _int(span.get("endTimeUnixNano"))
     latency = None
@@ -377,8 +497,7 @@ def _otel_span(
     tier = None
     if tier_from:
         tier = _text(attrs.get(tier_from)) or _text(resource_attrs.get(tier_from))
-    _finish(
-        result,
+    row = _clean_row(
         "otel",
         {
             "created_ts": start_ns / 1e9 if start_ns is not None else None,
@@ -386,7 +505,7 @@ def _otel_span(
             or _text(attrs.get("gen_ai.request.model")),
             "provider": _text(attrs.get("gen_ai.provider.name"))
             or _text(attrs.get("gen_ai.system")),
-            "request_id": _text(attrs.get("gen_ai.response.id")) or _text(span.get("spanId")),
+            "request_id": response_id or span_id,
             "latency_ms": latency,
             "success": not failed,
             "tokens_in": _first_int(
@@ -405,6 +524,11 @@ def _otel_span(
             "tier": tier,
         },
     )
+    return _ModelCall(
+        row=row,
+        span_key=(trace_id, span_id) if trace_id and span_id else None,
+        response_key=(trace_id, response_id) if trace_id and response_id else None,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -416,23 +540,35 @@ def _buckets(docs: Iterable[Any]) -> Iterator[Any]:
     for doc in docs:
         if isinstance(doc, dict) and isinstance(doc.get("data"), list):
             yield from doc["data"]
-        elif isinstance(doc, list):
-            yield from doc
+        elif isinstance(doc, list):  # buckets, or the pages of a paginated report
+            yield from _buckets(doc)
         else:
             yield doc
 
 
+def _usage_buckets(result: IngestResult, docs: Iterable[Any]) -> Iterator[dict[str, Any]]:
+    """Every bucket that has a ``results`` list; anything else is skipped and counted."""
+    for bucket in _buckets(docs):
+        if isinstance(bucket, dict) and isinstance(bucket.get("results"), list):
+            yield bucket
+        else:
+            result.records += 1
+            result.skip("not_a_usage_bucket")
+
+
 def _ingest_openai_usage(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
-    for bucket in _buckets(docs):
-        bucket = _dict(bucket)
+    for bucket in _usage_buckets(result, docs):
         start = parse_timestamp(bucket.get("start_time"))
-        for res in _list(bucket.get("results")):
+        for res in bucket["results"]:
             result.records += 1
             res = _dict(res)
             requests = _int(res.get("num_model_requests"))
             if not requests:
-                result.ignore("empty_result")
+                if _int(res.get("input_tokens")) or _int(res.get("output_tokens")):
+                    result.skip("missing_request_count")
+                else:
+                    result.ignore("empty_result")
                 continue
             if res.get("batch") is True:
                 result.skip("batch_pricing_not_modeled")
@@ -463,10 +599,9 @@ def _ingest_openai_usage(docs: list[Any], tier_from: str | None) -> IngestResult
 
 def _ingest_anthropic_usage(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
-    for bucket in _buckets(docs):
-        bucket = _dict(bucket)
+    for bucket in _usage_buckets(result, docs):
         start = parse_timestamp(bucket.get("starting_at"))
-        for res in _list(bucket.get("results")):
+        for res in bucket["results"]:
             result.records += 1
             res = _dict(res)
             service_tier = res.get("service_tier")

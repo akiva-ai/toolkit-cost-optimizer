@@ -181,17 +181,25 @@ class TestTierAndClassRules:
 
 
 class TestBuiltinTableMatchesSources:
-    """Spot checks against the pages cited in model_prices.json (retrieved 2026-09-26)."""
+    """Spot checks against the pages cited in model_prices.json (retrieved 2027-01-01)."""
 
     @pytest.mark.parametrize(
         ("model", "inp", "cached", "write", "write_1h", "out"),
         [
+            ("claude-opus-5-6", 4.0, 0.20, 5.0, 8.0, 20.0),
+            ("claude-sonnet-5-6", 2.0, 0.10, 2.5, 4.0, 10.0),
+            ("claude-haiku-5-5", 0.1, 0.01, 0.125, 0.2, 0.5),
             ("claude-opus-5-5", 4.0, 0.20, 5.0, 8.0, 20.0),
             ("claude-sonnet-5", 2.0, 0.20, 2.5, 4.0, 10.0),
             ("claude-haiku-4-5", 1.0, 0.10, 1.25, 2.0, 5.0),
+            ("gpt-6.3-astra", 8.0, 0.40, 10.0, None, 40.0),
+            ("gpt-6.2-sol", 2.0, 0.10, 2.5, None, 10.0),
+            ("gpt-5.6-sol", 5.0, 0.50, 6.25, None, 30.0),
             ("gpt-5.6-terra", 2.0, 0.20, 2.5, None, 12.0),
             ("gpt-5.4-mini", 0.75, 0.075, 0.75, None, 4.5),
             ("gpt-4o-mini", 0.15, 0.075, 0.15, None, 0.6),
+            ("gemini-4-carbon", 4.0, 0.20, None, None, 20.0),
+            ("gemini-3.8-flash", 1.50, 0.15, None, None, 7.5),
             ("gemini-2.5-flash", 0.30, 0.03, None, None, 2.5),
             ("gemini-3.5-flash", 1.50, 0.15, None, None, 9.0),
         ],
@@ -210,6 +218,11 @@ class TestBuiltinTableMatchesSources:
         assert p.cache_write_per_1m == write
         assert p.cache_write_1h_per_1m == write_1h
 
+    def test_haiku_5_5_costs_more_above_100k_prompt_tokens(self) -> None:
+        # "a request whose prompt is over 100,000 tokens pays higher prices"
+        assert BUILTIN.cost_usd("claude-haiku-5-5", 100_000, 1000) == pytest.approx(0.0105)
+        assert BUILTIN.cost_usd("claude-haiku-5-5", 100_001, 1000) == pytest.approx(0.0525005)
+
     def test_every_builtin_model_has_provider_and_cached_price(self) -> None:
         raw = json.loads(
             (
@@ -217,7 +230,7 @@ class TestBuiltinTableMatchesSources:
                 / "src/toolkit_cost_latency_opt/data/model_prices.json"
             ).read_text(encoding="utf-8")
         )
-        assert raw["as_of"] == "2026-09-26"
+        assert raw["as_of"] == "2027-01-01"
         assert set(raw["sources"]) == {"anthropic", "openai", "gemini"}
         for name, price in BUILTIN.models.items():
             assert price.provider in raw["sources"], name
