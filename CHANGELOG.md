@@ -33,8 +33,9 @@
   which also produced zero rows, is now read.
 - `ingest --format otel` writes one row per model call. A span exported twice
   and a second span for the same response in one trace (a framework span
-  around an SDK span) were each counted and priced again; they are now ignored
-  as `duplicate_span` and `duplicate_response`.
+  around an SDK span) were each counted and priced again; the most
+  complete span is now kept and the others are ignored as `duplicate_span` and
+  `duplicate_response`.
 - Reports on stdout are UTF-8 with a plain newline on every platform, as
   documented. With output redirected on Windows, a model or tier name outside
   cp1252 failed the command (exit 2), and other reports differed in bytes from

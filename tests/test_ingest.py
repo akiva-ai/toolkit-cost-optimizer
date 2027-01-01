@@ -313,8 +313,39 @@ class TestOtel:
         # Different responses, or other traces (test servers reuse ids), stay separate.
         assert rows(span("a", "t1", "msg_1", 10), span("b", "t1", "msg_2", 10)) == [10, 10]
         assert rows(span("a", "t1", "msg_1", 10), span("a", "t2", "msg_1", 10)) == [10, 10]
-        # A span without usage never hides the one that has it.
-        assert rows(span("a", "t1", "msg_1", None), span("b", "t1", "msg_1", 10)) == [None, 10]
+        # The span that has the usage is kept, whichever comes first.
+        assert rows(span("a", "t1", "msg_1", None), span("b", "t1", "msg_1", 10)) == [10]
+
+    @pytest.mark.parametrize("same_span", [True, False])
+    @pytest.mark.parametrize("complete_first", [True, False])
+    @pytest.mark.parametrize("lacks", ["model", "startTimeUnixNano", "output_tokens"])
+    def test_most_complete_report_of_a_call_is_kept(
+        self, lacks: str, complete_first: bool, same_span: bool
+    ) -> None:
+        def span(span_id: str, without: str = "") -> Any:
+            values = {
+                "gen_ai.operation.name": {"stringValue": "chat"},
+                "gen_ai.request.model": {"stringValue": "m"},
+                "gen_ai.response.id": {"stringValue": "msg_1"},
+                "gen_ai.usage.input_tokens": {"intValue": "10"},
+                "gen_ai.usage.output_tokens": {"intValue": "5"},
+            }
+            attrs = [
+                {"key": k, "value": v}
+                for k, v in values.items()
+                if not (without and k.endswith(without))
+            ]
+            out = {"traceId": "t1", "spanId": span_id, "startTimeUnixNano": "1"}
+            out.pop(without, None)
+            return {**out, "attributes": attrs}
+
+        spans = [span("a"), span("a" if same_span else "b", without=lacks)]
+        if not complete_first:
+            spans.reverse()
+        result = ingest("otel", [{"resourceSpans": [{"scopeSpans": [{"spans": spans}]}]}])
+        assert [(r["tokens_in"], r["tokens_out"]) for r in result.rows] == [(10, 5)]
+        reason = "duplicate_span" if same_span else "duplicate_response"
+        assert (dict(result.ignored), dict(result.skipped)) == ({reason: 1}, {})
 
     def test_non_otlp_document_is_skipped(self) -> None:
         result = ingest("otel", [{"spans": []}])

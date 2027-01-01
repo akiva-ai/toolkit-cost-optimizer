@@ -37,7 +37,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -188,20 +188,31 @@ def parse_timestamp(value: Any) -> float | None:
 
 def _finish(result: IngestResult, source: str, row: dict[str, Any]) -> None:
     """Drop absent values, validate against the v2 schema, and keep or skip the row."""
+    _keep_or_skip(result, _clean_row(source, row))
+
+
+def _clean_row(source: str, row: dict[str, Any]) -> dict[str, Any]:
     clean: dict[str, Any] = {"schema_version": 2, "source": source}
     clean.update({k: v for k, v in row.items() if v is not None})
+    return clean
+
+
+def _row_problem(clean: dict[str, Any]) -> str | None:
+    """Why a cleaned row cannot be kept, or None."""
     if "model" not in clean:
-        result.skip("missing_model")
-        return
+        return "missing_model"
     if "created_ts" not in clean:
-        result.skip("missing_timestamp")
-        return
+        return "missing_timestamp"
     issues = validate_inference_event(clean)
-    if issues:
-        first = issues[0]
-        result.skip(f"invalid_row:{first.field}:{first.message}")
-        return
-    result.rows.append(clean)
+    return f"invalid_row:{issues[0].field}:{issues[0].message}" if issues else None
+
+
+def _keep_or_skip(result: IngestResult, clean: dict[str, Any]) -> None:
+    problem = _row_problem(clean)
+    if problem:
+        result.skip(problem)
+    else:
+        result.rows.append(clean)
 
 
 # ---------------------------------------------------------------------------
@@ -395,9 +406,24 @@ def _attributes(items: Any) -> dict[str, Any]:
     return out
 
 
+@dataclass
+class _ModelCall:
+    """The row of one inference span, and the keys that a repeat of it would share."""
+
+    row: dict[str, Any]
+    span_key: tuple[str, str] | None
+    response_key: tuple[str, str] | None
+
+    def completeness(self) -> tuple[bool, int, int]:
+        """Usable rows first, then input and output tokens, then the finer token counts."""
+        tokens = [k for k in self.row if k.startswith("tokens_")]
+        priced = len({"tokens_in", "tokens_out"} & set(tokens))
+        return _row_problem(self.row) is None, priced, len(tokens)
+
+
 def _ingest_otel(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
-    seen: set[tuple[str, str, str]] = set()
+    calls: list[_ModelCall] = []
     for doc in docs:
         if not isinstance(doc, dict) or not isinstance(doc.get("resourceSpans"), list):
             result.records += 1
@@ -408,62 +434,59 @@ def _ingest_otel(docs: list[Any], tier_from: str | None) -> IngestResult:
             for ss in _list(_dict(rs).get("scopeSpans")):
                 for span in _list(_dict(ss).get("spans")):
                     result.records += 1
-                    _otel_span(result, _dict(span), resource_attrs, tier_from, seen)
+                    call = _otel_call(result, _dict(span), resource_attrs, tier_from)
+                    if call is not None:
+                        calls.append(call)
+    # The same span can be exported twice (retries, two pipelines into one file), and nested
+    # instrumentations (a framework around an SDK) write two spans for one model response.
+    calls = _without_repeats(result, calls, "duplicate_span", lambda c: c.span_key)
+    calls = _without_repeats(result, calls, "duplicate_response", lambda c: c.response_key)
+    for call in calls:
+        _keep_or_skip(result, call.row)
     return result
 
 
-def _is_repeated_span(
+def _without_repeats(
     result: IngestResult,
-    span: dict[str, Any],
-    response_id: str | None,
-    has_usage: bool,
-    seen: set[tuple[str, str, str]],
-) -> bool:
-    """True, with the reason counted, for a model call that an earlier span already reported.
+    calls: list[_ModelCall],
+    reason: str,
+    key_of: Callable[[_ModelCall], tuple[str, str] | None],
+) -> list[_ModelCall]:
+    """Of the calls that share a key keep the most complete one, and count the others.
 
-    The same span can be exported twice (retries, two pipelines into one file), and nested
-    instrumentations (a framework around an SDK) write two spans for one model response.
-    Only a span with token usage claims its response, so usage is never dropped.
+    Which span comes first in a file says nothing about which one has the usage. Calls
+    without a key are all kept.
     """
-    trace_id, span_id = _text(span.get("traceId")), _text(span.get("spanId"))
-    if trace_id is None:
-        return False
-    span_key = ("span", trace_id, span_id) if span_id else None
-    response_key = ("response", trace_id, response_id) if response_id else None
-    if span_key in seen:
-        result.ignore("duplicate_span")
-        return True
-    if response_key in seen:
-        result.ignore("duplicate_response")
-        return True
-    if span_key:
-        seen.add(span_key)
-    if response_key and has_usage:
-        seen.add(response_key)
-    return False
+    best: dict[tuple[str, str], _ModelCall] = {}
+    for call in calls:
+        key = key_of(call)
+        if key is None:
+            continue
+        if key not in best:
+            best[key] = call
+            continue
+        result.ignore(reason)
+        if call.completeness() > best[key].completeness():
+            best[key] = call
+    return [c for c in calls if (key := key_of(c)) is None or best[key] is c]
 
 
-def _otel_span(
+def _otel_call(
     result: IngestResult,
     span: dict[str, Any],
     resource_attrs: dict[str, Any],
     tier_from: str | None,
-    seen: set[tuple[str, str, str]],
-) -> None:
+) -> _ModelCall | None:
     attrs = _attributes(span.get("attributes"))
     operation = attrs.get("gen_ai.operation.name")
     if operation is None:
         result.ignore("not_a_genai_span")
-        return
+        return None
     if operation not in INFERENCE_OPERATIONS:
         result.ignore(f"operation:{operation}")
-        return
+        return None
+    trace_id, span_id = _text(span.get("traceId")), _text(span.get("spanId"))
     response_id = _text(attrs.get("gen_ai.response.id"))
-    tokens_in = _first_int(
-        attrs.get("gen_ai.usage.input_tokens"), attrs.get("gen_ai.usage.prompt_tokens")
-    )
-    if _is_repeated_span(result, span, response_id, tokens_in is not None, seen):
-        return
     start_ns = _int(span.get("startTimeUnixNano"))
     end_ns = _int(span.get("endTimeUnixNano"))
     latency = None
@@ -474,8 +497,7 @@ def _otel_span(
     tier = None
     if tier_from:
         tier = _text(attrs.get(tier_from)) or _text(resource_attrs.get(tier_from))
-    _finish(
-        result,
+    row = _clean_row(
         "otel",
         {
             "created_ts": start_ns / 1e9 if start_ns is not None else None,
@@ -483,10 +505,12 @@ def _otel_span(
             or _text(attrs.get("gen_ai.request.model")),
             "provider": _text(attrs.get("gen_ai.provider.name"))
             or _text(attrs.get("gen_ai.system")),
-            "request_id": response_id or _text(span.get("spanId")),
+            "request_id": response_id or span_id,
             "latency_ms": latency,
             "success": not failed,
-            "tokens_in": tokens_in,
+            "tokens_in": _first_int(
+                attrs.get("gen_ai.usage.input_tokens"), attrs.get("gen_ai.usage.prompt_tokens")
+            ),
             "tokens_out": _first_int(
                 attrs.get("gen_ai.usage.output_tokens"),
                 attrs.get("gen_ai.usage.completion_tokens"),
@@ -499,6 +523,11 @@ def _otel_span(
             "tokens_reasoning": _int(attrs.get("gen_ai.usage.reasoning.output_tokens")),
             "tier": tier,
         },
+    )
+    return _ModelCall(
+        row=row,
+        span_key=(trace_id, span_id) if trace_id and span_id else None,
+        response_key=(trace_id, response_id) if trace_id and response_id else None,
     )
 
 
