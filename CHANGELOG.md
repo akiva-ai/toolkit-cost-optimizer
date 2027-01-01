@@ -31,6 +31,9 @@
   documented. With output redirected on Windows, a model or tier name outside
   cp1252 failed the command (exit 2), and other reports differed in bytes from
   the `--out` file.
+- `ingest` reads a `.json` file that holds one document per line, which is what
+  the OpenTelemetry Collector file exporter writes to a `.json` path. It failed
+  with `Extra data`.
 
 ## 1.0.0 - 2026-10-02
 

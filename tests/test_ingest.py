@@ -463,6 +463,19 @@ class TestInputHandling:
         assert parse_timestamp(-5) is None
         assert parse_timestamp(None) is None
 
+    def test_json_file_with_one_document_per_line(self, tmp_path: Path) -> None:
+        # The Collector's file exporter writes JSON lines, commonly to a path ending .json.
+        line = (FIXTURES / "litellm_payload.jsonl").read_text(encoding="utf-8")
+        src = tmp_path / "payloads.json"
+        src.write_text(line, encoding="utf-8")
+        assert len(ingest("litellm-payload", load_documents(src)).rows) == 2
+
+    def test_broken_json_file_keeps_its_own_error(self, tmp_path: Path) -> None:
+        src = tmp_path / "broken.json"
+        src.write_text('{\n "data": [}\n', encoding="utf-8")
+        with pytest.raises(ValueError, match="Invalid JSON in broken.json"):
+            load_documents(src)
+
     def test_rows_must_be_jsonl_and_not_the_input(self, tmp_path: Path) -> None:
         src = tmp_path / "in.jsonl"
         src.write_text((FIXTURES / "litellm_payload.jsonl").read_text(), encoding="utf-8")

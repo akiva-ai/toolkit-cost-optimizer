@@ -354,7 +354,7 @@ toolkit-mlsbom verify-file report.json --public-key signing.pub
 ## Safety notes
 
 - Input files must be regular files (no symlinks).
-- Log inputs must be `.jsonl`; policy, price and eval-report inputs must be `.json`; `ingest` reads `.json` or `.jsonl`.
+- Log inputs must be `.jsonl`; policy, price and eval-report inputs must be `.json`; `ingest` reads `.json` (one document, or one per line) or `.jsonl`.
 - Outputs: `--out` and `--policy-out` must be `.json`, `--rows` `.jsonl`, `--litellm-config` `.yaml`/`.yml`; none may be a symlink.
 - Maximum file size is 1 GB.
 - Error messages written to logs are redacted for common secret patterns.

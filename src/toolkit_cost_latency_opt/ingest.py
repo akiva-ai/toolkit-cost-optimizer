@@ -90,10 +90,17 @@ class IngestResult:
 
 
 def load_documents(path: Path) -> list[Any]:
-    """A ``.jsonl`` file is one document per line; a ``.json`` file is one document."""
+    """A ``.jsonl`` file is one document per line; a ``.json`` file is one document, or one
+    per line when more follows the first (as the Collector's file exporter writes it)."""
     if path.suffix.lower() == ".jsonl":
         return list(_read_jsonl_values(path))
-    return [read_json(path)]
+    try:
+        return [read_json(path)]
+    except ValueError as e:
+        cause = e.__cause__
+        if isinstance(cause, json.JSONDecodeError) and cause.msg == "Extra data":
+            return list(_read_jsonl_values(path))
+        raise
 
 
 def _read_jsonl_values(path: Path) -> Iterator[Any]:
