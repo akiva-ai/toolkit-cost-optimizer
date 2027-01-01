@@ -14,6 +14,10 @@
   rerank, images, audio, moderation, search; counted as `call_type:NAME`) and
   skips finished batches (`batch_pricing_not_modeled`, exit 4). `simulate` and
   `route` priced embedding and whole-batch tokens as standard chat requests.
+- `ingest --format litellm-payload` reads Anthropic cache writes from
+  `usage_object.cache_creation_input_tokens` when the prompt details do not
+  have them (LiteLLM 1.72, for example). The writes were dropped and priced as
+  plain input.
 
 ## 1.0.0 - 2026-10-02
 

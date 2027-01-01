@@ -127,6 +127,28 @@ class TestLiteLLMPayload:
         assert failed["success"] is False
         assert failed["tokens_in"] == 50
 
+    def test_cache_writes_only_at_the_top_level_of_usage(self) -> None:
+        # LiteLLM 1.72's PromptTokensDetailsWrapper has no cache-creation field: the Usage
+        # dump carries cache writes only as cache_creation_input_tokens.
+        usage = {
+            "prompt_tokens": 10_000,
+            "completion_tokens": 10,
+            "prompt_tokens_details": {"audio_tokens": None, "cached_tokens": 1000},
+            "cache_creation_input_tokens": 8000,
+            "cache_read_input_tokens": 1000,
+        }
+        rec = {
+            "model": "claude-opus-5",
+            "startTime": 1.0,
+            "prompt_tokens": 10_000,
+            "completion_tokens": 10,
+            "metadata": {"usage_object": usage},
+        }
+        no_details = {**rec, "metadata": {"usage_object": {**usage, "prompt_tokens_details": None}}}
+        for row in ingest("litellm-payload", [rec, no_details]).rows:
+            assert row["tokens_cache_write"] == 8000
+            assert row["tokens_cache_read"] == 1000
+
 
 def _spend_log(**fields: Any) -> dict[str, Any]:
     return {

@@ -211,8 +211,10 @@ def _litellm_usage(metadata: dict[str, Any]) -> dict[str, int | None]:
     ``prompt_tokens_details.cached_tokens``, cache writes
     ``prompt_tokens_details.cache_write_tokens`` / ``cache_creation_tokens`` with a
     ``cache_creation_token_details.ephemeral_1h_input_tokens`` split, and reasoning is
-    ``completion_tokens_details.reasoning_tokens``. Spend logs also copy the cache
-    counts into ``metadata.additional_usage_values``.
+    ``completion_tokens_details.reasoning_tokens``. Releases whose prompt details have no
+    cache-write field (1.72, for example) report Anthropic cache writes only as the usage
+    object's own ``cache_creation_input_tokens``. Spend logs also copy the cache counts
+    into ``metadata.additional_usage_values``.
     """
     extra = _dict(metadata.get("additional_usage_values"))
     usage = _dict(metadata.get("usage_object"))
@@ -223,12 +225,15 @@ def _litellm_usage(metadata: dict[str, Any]) -> dict[str, int | None]:
     creation = _dict(prompt.get("cache_creation_token_details"))
     return {
         "tokens_cache_read": _first_int(
-            extra.get("cache_read_input_tokens"), prompt.get("cached_tokens")
+            extra.get("cache_read_input_tokens"),
+            prompt.get("cached_tokens"),
+            usage.get("cache_read_input_tokens"),
         ),
         "tokens_cache_write": _first_int(
             extra.get("cache_creation_input_tokens"),
             prompt.get("cache_write_tokens"),
             prompt.get("cache_creation_tokens"),
+            usage.get("cache_creation_input_tokens"),
         ),
         "tokens_cache_write_1h": _int(creation.get("ephemeral_1h_input_tokens")) or None,
         "tokens_reasoning": _int(completion.get("reasoning_tokens")),
