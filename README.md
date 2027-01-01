@@ -16,7 +16,7 @@ It is an offline analyzer with no runtime dependencies. It does not call any LLM
 |---|---|---|
 | `ingest` | Working | Converts LiteLLM spend logs and logging payloads, OpenTelemetry GenAI spans (OTLP/JSON) and OpenAI/Anthropic usage exports into log rows. Reads files you export; it does not connect to a gateway, collector or provider API. |
 | `route` | Working | Counterfactual routing under a quality floor: joins per-request quality scores (from log rows or eval reports) to your traffic, prices every tier-to-model policy, and reports the cheapest policy that keeps quality (optionally at a confidence level), the savings against today's routing, and the cost/quality Pareto frontier. Writes the chosen policy and a LiteLLM proxy config with budgets. |
-| `simulate` | Working (cost only) | Re-prices each request under a given tier-to-model policy from its token classes and a dated price table covering 35 current Anthropic, OpenAI and Gemini models. It cannot predict latency, success or output quality on the target model, so it does not report them; `route` handles quality. |
+| `simulate` | Working (cost only) | Re-prices each request under a given tier-to-model policy from its token classes and a dated price table covering 53 Anthropic, OpenAI and Gemini models. It cannot predict latency, success or output quality on the target model, so it does not report them; `route` handles quality. |
 | `summarize` | Working | Per model: request count, success rate, total logged cost, p50/p95 latency, and how many rows each figure rests on. Measurements a row does not carry are reported as `null`, never as zero. |
 | `validate` | Working | Checks each row against the row schema and reports issues by field. Every other command also validates every row and refuses invalid input. |
 | `recommend` | Working (simple) | Picks the model with the lowest average **logged** `cost_usd` among models that meet `--max-p95-ms`, `--min-success` and `--min-samples`. No quality signal beyond `success`; prefer `route`. |
@@ -255,7 +255,7 @@ A default model plus optional tier overrides:
 
 ### Built-in table
 
-The package ships a dated table at `src/toolkit_cost_latency_opt/data/model_prices.json` (`as_of: 2026-09-26`) with 35 current models from Anthropic (Claude Fable, Opus, Sonnet and Haiku), OpenAI (GPT-6, GPT-5.x, GPT-4.1/4o, o3/o4-mini) and Google (Gemini 3.x and 2.5). Every price was checked against the provider's official pricing page on that date; the page URLs and the billing rules used are recorded in the file's `sources`. The prices are the standard tier in the default region: batch, flex, priority/fast mode and data-residency surcharges are not included. Provider prices change, so pass your own table for anything that matters.
+The package ships a dated table at `src/toolkit_cost_latency_opt/data/model_prices.json` (`as_of: 2027-01-01`) with 53 models from Anthropic (Claude Fable, Opus, Sonnet and Haiku), OpenAI (GPT-6.x, GPT-5.x, GPT-4.1/4o, o3/o4-mini) and Google (Gemini 4, 3.x and 2.5). Prices were checked against the providers' official pages on that date. Older models that those pages no longer list keep their last checked price, so that older logs can still be priced; the file's `sources` names them. The page URLs and the billing rules used are recorded there too. The prices are the standard tier in the default region: batch, flex, priority/fast mode and data-residency surcharges are not included. Provider prices change, so pass your own table for anything that matters.
 
 ### Token classes
 
@@ -271,8 +271,8 @@ cost = (tokens_in - tokens_cache_read - tokens_cache_write) x input
 ```
 
 - **Reasoning tokens** are billed as output tokens by Anthropic, OpenAI and Google (each page is cited in the table), so they use the output rate unless a model sets `reasoning_per_1m`.
-- **Cache writes**: Anthropic prices 5-minute and 1-hour writes separately. OpenAI charges 1.25x input for GPT-5.6 and later and "no additional cache-write charge" for earlier models, so those models' `cache_write_per_1m` equals their input price. Gemini has no per-token cache-write price.
-- **Long context**: some OpenAI and Gemini models charge more for the whole request when the prompt is over 272K (OpenAI) or 200K (Gemini) tokens. A per-request row above the threshold is priced at the long-context rates. An aggregate row (`requests` > 1) cannot show each prompt's size, so it is priced at the standard rate and counted in `base_tier_assumed_rows`.
+- **Cache writes**: Anthropic prices 5-minute and 1-hour writes separately. OpenAI charges 1.25x input for GPT-5.6 and later (30-minute writes; its 12-hour writes cost more, and logs do not tell them apart) and "no additional cache-write charge" for earlier models, so those models' `cache_write_per_1m` equals their input price. Gemini has no per-token cache-write price.
+- **Long context**: some models charge more for the whole request when the prompt is over 272K (OpenAI), 200K (Gemini) or 100K (Claude Haiku 5.5) tokens. A per-request row above the threshold is priced at the long-context rates. An aggregate row (`requests` > 1) cannot show each prompt's size, so it is priced at the standard rate and counted in `base_tier_assumed_rows`.
 - **Fail closed**: a row that uses a token class its model has no price for (for example cache writes on a Gemini model) is reported as unpriced with a reason in `unpriced_reasons` (`missing_token_counts`, `no_cached_input_price`, `no_cache_write_price`, `no_cache_write_1h_price`), never priced at a guessed rate.
 - **Model names** match exactly, by an alias listed in the table (`claude-haiku-4-5-20251001`), or without a `provider/` prefix (`openai/gpt-4o`). There is no fuzzy matching.
 

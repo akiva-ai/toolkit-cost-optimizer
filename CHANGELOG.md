@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- The built-in price table is dated 2027-01-01 and covers 53 models. New: Claude Fable 5.2,
+  Opus 5.6, 4.7, 4.6 and 4.5, Sonnet 5.6 and 5.5 and Haiku 5.5; GPT-6.3 Astra, GPT-6.2 Sol and
+  GPT-6.1 Terra; Gemini 4, Helium, 3.6 Flash, 3.1 Flash-Lite and 3 Flash Preview. Changed:
+  `gpt-5.6-sol` is back at its list price ($5 in, $30 out) and `gemini-3.8-flash` doubled on
+  January 1, 2027 ($1.50 in, $7.50 out), so `simulate` and `route` give higher costs for both.
+
 ### Fixed
 
 - `ingest` ignores hits in LiteLLM's own response cache (`cache_hit` true) and
