@@ -10,6 +10,10 @@
   never happened and overstated both the baseline and the savings. Re-ingest
   LiteLLM logs that contain cache hits; `summarize` no longer counts them as
   requests either.
+- `ingest` ignores LiteLLM records that are not text generation (embeddings,
+  rerank, images, audio, moderation, search; counted as `call_type:NAME`) and
+  skips finished batches (`batch_pricing_not_modeled`, exit 4). `simulate` and
+  `route` priced embedding and whole-batch tokens as standard chat requests.
 
 ## 1.0.0 - 2026-10-02
 

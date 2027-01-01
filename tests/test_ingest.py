@@ -175,6 +175,35 @@ class TestLiteLLMRecordsThatAreNotModelCalls:
         assert result.ignored == {"litellm_cache_hit": 1}
         assert len(result.rows) == 1
 
+    @pytest.mark.parametrize("call_type", ["embedding", "aembedding", "arerank", "aspeech"])
+    def test_non_generation_calls_are_ignored(self, call_type: str) -> None:
+        # 1M embedding tokens cost $0.02; routed to claude-opus-5 they would price at $5.
+        rec = _spend_log(
+            call_type=call_type,
+            model="text-embedding-3-small",
+            prompt_tokens=1_000_000,
+            completion_tokens=0,
+            spend=0.02,
+        )
+        result = ingest("litellm-spendlogs", [[_spend_log(), rec]])
+        assert [r["model"] for r in result.rows] == ["claude-opus-5"]
+        assert result.ignored == {f"call_type:{call_type}": 1}
+
+    def test_batch_results_are_skipped_like_batch_usage(self) -> None:
+        # LiteLLM logs a finished batch as one record with the whole batch's tokens.
+        batch = _spend_log(call_type="aretrieve_batch", prompt_tokens=1_000_000)
+        poll = _spend_log(call_type="aretrieve_batch", prompt_tokens=0, completion_tokens=0)
+        result = ingest("litellm-spendlogs", [[batch, poll]])
+        assert result.rows == []
+        assert result.skipped == {"batch_pricing_not_modeled": 1}
+        assert result.ignored == {"call_type:aretrieve_batch": 1}
+
+    @pytest.mark.parametrize(
+        "call_type", ["acompletion", "aresponses", "anthropic_messages", "pass_through_endpoint"]
+    )
+    def test_generation_and_unlisted_calls_are_kept(self, call_type: str) -> None:
+        assert len(ingest("litellm-spendlogs", [[_spend_log(call_type=call_type)]]).rows) == 1
+
 
 class TestOtel:
     def test_rows(self, tmp_path: Path, capsys: CapSys) -> None:

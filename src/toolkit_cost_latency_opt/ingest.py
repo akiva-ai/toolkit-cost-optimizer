@@ -51,6 +51,24 @@ FORMATS = ("litellm-spendlogs", "litellm-payload", "otel", "openai-usage", "anth
 # gen_ai.operation.name values that are a model inference call (priced per token).
 INFERENCE_OPERATIONS = frozenset({"chat", "text_completion", "generate_content"})
 
+# LiteLLM call types (``CallTypes`` in litellm/types/utils.py, without the async ``a``
+# prefix) that are not text generation, so a chat model could not have served them.
+LITELLM_NON_GENERATION_CALLS = frozenset(
+    {
+        "embedding",
+        "image_generation",
+        "image_edit",
+        "moderation",
+        "transcription",
+        "speech",
+        "rerank",
+        "search",
+        "vector_store_search",
+    }
+)
+# A finished batch is logged under these with the token counts of the whole batch.
+LITELLM_BATCH_CALLS = frozenset({"retrieve_batch", "aretrieve_batch"})
+
 # OTLP status code ERROR (opentelemetry-proto trace.proto: STATUS_CODE_ERROR = 2).
 OTLP_STATUS_ERROR = 2
 
@@ -245,16 +263,28 @@ def _litellm_records(docs: Iterable[Any]) -> Iterator[Any]:
             yield doc
 
 
-def _ignored_litellm_record(rec: dict[str, Any]) -> str | None:
-    """Why a LiteLLM record is not a model call to price, or None when it is one.
+def _is_litellm_model_call(result: IngestResult, rec: dict[str, Any]) -> bool:
+    """False, with the reason counted, for a LiteLLM record that cannot be priced per token.
 
     A hit in LiteLLM's own response cache repeats the cached response's token counts, but
     no provider was called and LiteLLM logs it at zero cost. ``cache_hit`` is a string
     column in spend logs (``"True"``) and a boolean in the logging payload.
     """
+    call_type = rec.get("call_type")
     if rec.get("cache_hit") in (True, "True", "true"):
-        return "litellm_cache_hit"
-    return None
+        result.ignore("litellm_cache_hit")
+    elif not isinstance(call_type, str):
+        return True
+    elif call_type.removeprefix("a") in LITELLM_NON_GENERATION_CALLS:
+        result.ignore(f"call_type:{call_type}")
+    elif call_type in LITELLM_BATCH_CALLS:
+        if _int(rec.get("prompt_tokens")) or _int(rec.get("completion_tokens")):
+            result.skip("batch_pricing_not_modeled")
+        else:
+            result.ignore(f"call_type:{call_type}")  # a status poll
+    else:
+        return True
+    return False
 
 
 def _ingest_litellm_spendlogs(docs: list[Any], tier_from: str | None) -> IngestResult:
@@ -264,9 +294,7 @@ def _ingest_litellm_spendlogs(docs: list[Any], tier_from: str | None) -> IngestR
         if not isinstance(rec, dict):
             result.skip("not_an_object")
             continue
-        ignored = _ignored_litellm_record(rec)
-        if ignored is not None:
-            result.ignore(ignored)
+        if not _is_litellm_model_call(result, rec):
             continue
         metadata = _dict(rec.get("metadata"))
         start = parse_timestamp(rec.get("startTime"))
@@ -301,9 +329,7 @@ def _ingest_litellm_payload(docs: list[Any], tier_from: str | None) -> IngestRes
         if not isinstance(rec, dict):
             result.skip("not_an_object")
             continue
-        ignored = _ignored_litellm_record(rec)
-        if ignored is not None:
-            result.ignore(ignored)
+        if not _is_litellm_model_call(result, rec):
             continue
         metadata = _dict(rec.get("metadata"))
         usage_meta = metadata if metadata.get("usage_object") else _dict(rec.get("hidden_params"))
