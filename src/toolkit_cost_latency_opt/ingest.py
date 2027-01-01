@@ -467,23 +467,35 @@ def _buckets(docs: Iterable[Any]) -> Iterator[Any]:
     for doc in docs:
         if isinstance(doc, dict) and isinstance(doc.get("data"), list):
             yield from doc["data"]
-        elif isinstance(doc, list):
-            yield from doc
+        elif isinstance(doc, list):  # buckets, or the pages of a paginated report
+            yield from _buckets(doc)
         else:
             yield doc
 
 
+def _usage_buckets(result: IngestResult, docs: Iterable[Any]) -> Iterator[dict[str, Any]]:
+    """Every bucket that has a ``results`` list; anything else is skipped and counted."""
+    for bucket in _buckets(docs):
+        if isinstance(bucket, dict) and isinstance(bucket.get("results"), list):
+            yield bucket
+        else:
+            result.records += 1
+            result.skip("not_a_usage_bucket")
+
+
 def _ingest_openai_usage(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
-    for bucket in _buckets(docs):
-        bucket = _dict(bucket)
+    for bucket in _usage_buckets(result, docs):
         start = parse_timestamp(bucket.get("start_time"))
-        for res in _list(bucket.get("results")):
+        for res in bucket["results"]:
             result.records += 1
             res = _dict(res)
             requests = _int(res.get("num_model_requests"))
             if not requests:
-                result.ignore("empty_result")
+                if _int(res.get("input_tokens")) or _int(res.get("output_tokens")):
+                    result.skip("missing_request_count")
+                else:
+                    result.ignore("empty_result")
                 continue
             if res.get("batch") is True:
                 result.skip("batch_pricing_not_modeled")
@@ -514,10 +526,9 @@ def _ingest_openai_usage(docs: list[Any], tier_from: str | None) -> IngestResult
 
 def _ingest_anthropic_usage(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
-    for bucket in _buckets(docs):
-        bucket = _dict(bucket)
+    for bucket in _usage_buckets(result, docs):
         start = parse_timestamp(bucket.get("starting_at"))
-        for res in _list(bucket.get("results")):
+        for res in bucket["results"]:
             result.records += 1
             res = _dict(res)
             service_tier = res.get("service_tier")

@@ -18,6 +18,11 @@
   `usage_object.cache_creation_input_tokens` when the prompt details do not
   have them (LiteLLM 1.72, for example). The writes were dropped and priced as
   plain input.
+- `ingest` for `openai-usage` and `anthropic-usage` skips input that is not a
+  usage report (`not_a_usage_bucket`) and OpenAI results with tokens but no
+  request count (`missing_request_count`), and exits 4. An API error body or
+  the wrong file used to pass with zero rows. A JSON array of report pages,
+  which also produced zero rows, is now read.
 
 ## 1.0.0 - 2026-10-02
 

@@ -341,6 +341,40 @@ class TestProviderUsageExports:
             }
         ]
 
+    @pytest.mark.parametrize("fmt", ["openai-usage", "anthropic-usage"])
+    def test_input_that_is_not_a_usage_report_fails(
+        self, fmt: str, tmp_path: Path, capsys: CapSys
+    ) -> None:
+        # An API error body, or another tool's export, must not pass as "no usage".
+        src = tmp_path / "usage.json"
+        argv = ["ingest", "--format", fmt, "--input", str(src)]
+        for doc, n in (({"error": {"message": "invalid key"}}, 1), ([_spend_log(), 7], 2)):
+            src.write_text(json.dumps(doc), encoding="utf-8")
+            code = main([*argv, "--rows", str(tmp_path / "rows.jsonl")])
+            summary = envelope(capsys.readouterr().out)["predicate"]["summary"]
+            assert code == EXIT_VALIDATION_FAILED
+            assert summary["skipped_reasons"] == {"not_a_usage_bucket": n}
+
+    def test_anthropic_report_read_as_openai_is_not_empty_usage(self) -> None:
+        docs = load_documents(FIXTURES / "anthropic_usage.json")
+        result = ingest("openai-usage", docs)
+        assert result.skipped == {"missing_request_count": 3}
+        assert result.ignored == {}
+
+    @pytest.mark.parametrize(
+        ("fmt", "fixture"),
+        [("openai-usage", "openai_usage.json"), ("anthropic-usage", "anthropic_usage.json")],
+    )
+    def test_json_array_of_pages(self, fmt: str, fixture: str) -> None:
+        # Paginated responses collected into one array, as `jq -s .` writes them.
+        (page,) = load_documents(FIXTURES / fixture)
+        assert len(ingest(fmt, [[page, page]]).rows) == 2 * len(ingest(fmt, [page]).rows) > 0
+
+    def test_page_without_usage_is_empty_not_an_error(self) -> None:
+        page = {"data": [{"start_time": 1790380800, "results": []}], "has_more": False}
+        result = ingest("openai-usage", [page])
+        assert (result.records, result.skipped) == (0, {})
+
 
 class TestEndToEnd:
     def test_ingested_rows_feed_simulate(self, tmp_path: Path, capsys: CapSys) -> None:
