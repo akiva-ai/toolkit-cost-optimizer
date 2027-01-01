@@ -23,6 +23,10 @@
   request count (`missing_request_count`), and exits 4. An API error body or
   the wrong file used to pass with zero rows. A JSON array of report pages,
   which also produced zero rows, is now read.
+- `ingest --format otel` writes one row per model call. A span exported twice
+  and a second span for the same response in one trace (a framework span
+  around an SDK span) were each counted and priced again; they are now ignored
+  as `duplicate_span` and `duplicate_response`.
 
 ## 1.0.0 - 2026-10-02
 

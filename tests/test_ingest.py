@@ -279,6 +279,43 @@ class TestOtel:
         assert row["tokens_cache_write"] == 40
         assert row["tokens_in"] == 100
 
+    def test_exported_twice_is_one_request(self, tmp_path: Path, capsys: CapSys) -> None:
+        # A Collector retry, or two pipelines into one file, writes the same span again.
+        line = (FIXTURES / "otel_traces.jsonl").read_text(encoding="utf-8").strip()
+        src, rows = tmp_path / "traces.jsonl", tmp_path / "rows.jsonl"
+        src.write_text(f"{line}\n{line}\n", encoding="utf-8")
+        argv = ["ingest", "--format", "otel", "--input", str(src), "--rows", str(rows)]
+        assert main(argv) == EXIT_SUCCESS
+        summary = envelope(capsys.readouterr().out)["predicate"]["summary"]
+        assert summary["rows_written"] == 2
+        assert summary["ignored_reasons"]["duplicate_span"] == 2
+
+    def test_one_response_seen_by_two_instrumentations(self) -> None:
+        # A framework span around an SDK span reports the same model response twice.
+        def span(span_id: str, trace_id: str, response_id: str, tokens: int | None) -> Any:
+            attrs = [
+                {"key": "gen_ai.operation.name", "value": {"stringValue": "chat"}},
+                {"key": "gen_ai.request.model", "value": {"stringValue": "m"}},
+                {"key": "gen_ai.response.id", "value": {"stringValue": response_id}},
+            ]
+            if tokens is not None:
+                value = {"intValue": str(tokens)}
+                attrs.append({"key": "gen_ai.usage.input_tokens", "value": value})
+            ids = {"traceId": trace_id, "spanId": span_id}
+            return {**ids, "startTimeUnixNano": "1", "attributes": attrs}
+
+        def rows(*spans: Any) -> list[Any]:
+            doc = {"resourceSpans": [{"scopeSpans": [{"spans": list(spans)}]}]}
+            return [r.get("tokens_in") for r in ingest("otel", [doc]).rows]
+
+        assert rows(span("a", "t1", "msg_1", 10), span("b", "t1", "msg_1", 10)) == [10]
+        assert rows(span("a", "t1", "msg_1", 10), span("b", "t1", "msg_1", None)) == [10]
+        # Different responses, or other traces (test servers reuse ids), stay separate.
+        assert rows(span("a", "t1", "msg_1", 10), span("b", "t1", "msg_2", 10)) == [10, 10]
+        assert rows(span("a", "t1", "msg_1", 10), span("a", "t2", "msg_1", 10)) == [10, 10]
+        # A span without usage never hides the one that has it.
+        assert rows(span("a", "t1", "msg_1", None), span("b", "t1", "msg_1", 10)) == [None, 10]
+
     def test_non_otlp_document_is_skipped(self) -> None:
         result = ingest("otel", [{"spans": []}])
         assert result.skipped == {"not_otlp_trace_data": 1}

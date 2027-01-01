@@ -390,6 +390,7 @@ def _attributes(items: Any) -> dict[str, Any]:
 
 def _ingest_otel(docs: list[Any], tier_from: str | None) -> IngestResult:
     result = IngestResult()
+    seen: set[tuple[str, str, str]] = set()
     for doc in docs:
         if not isinstance(doc, dict) or not isinstance(doc.get("resourceSpans"), list):
             result.records += 1
@@ -400,8 +401,39 @@ def _ingest_otel(docs: list[Any], tier_from: str | None) -> IngestResult:
             for ss in _list(_dict(rs).get("scopeSpans")):
                 for span in _list(_dict(ss).get("spans")):
                     result.records += 1
-                    _otel_span(result, _dict(span), resource_attrs, tier_from)
+                    _otel_span(result, _dict(span), resource_attrs, tier_from, seen)
     return result
+
+
+def _is_repeated_span(
+    result: IngestResult,
+    span: dict[str, Any],
+    response_id: str | None,
+    has_usage: bool,
+    seen: set[tuple[str, str, str]],
+) -> bool:
+    """True, with the reason counted, for a model call that an earlier span already reported.
+
+    The same span can be exported twice (retries, two pipelines into one file), and nested
+    instrumentations (a framework around an SDK) write two spans for one model response.
+    Only a span with token usage claims its response, so usage is never dropped.
+    """
+    trace_id, span_id = _text(span.get("traceId")), _text(span.get("spanId"))
+    if trace_id is None:
+        return False
+    span_key = ("span", trace_id, span_id) if span_id else None
+    response_key = ("response", trace_id, response_id) if response_id else None
+    if span_key in seen:
+        result.ignore("duplicate_span")
+        return True
+    if response_key in seen:
+        result.ignore("duplicate_response")
+        return True
+    if span_key:
+        seen.add(span_key)
+    if response_key and has_usage:
+        seen.add(response_key)
+    return False
 
 
 def _otel_span(
@@ -409,6 +441,7 @@ def _otel_span(
     span: dict[str, Any],
     resource_attrs: dict[str, Any],
     tier_from: str | None,
+    seen: set[tuple[str, str, str]],
 ) -> None:
     attrs = _attributes(span.get("attributes"))
     operation = attrs.get("gen_ai.operation.name")
@@ -417,6 +450,12 @@ def _otel_span(
         return
     if operation not in INFERENCE_OPERATIONS:
         result.ignore(f"operation:{operation}")
+        return
+    response_id = _text(attrs.get("gen_ai.response.id"))
+    tokens_in = _first_int(
+        attrs.get("gen_ai.usage.input_tokens"), attrs.get("gen_ai.usage.prompt_tokens")
+    )
+    if _is_repeated_span(result, span, response_id, tokens_in is not None, seen):
         return
     start_ns = _int(span.get("startTimeUnixNano"))
     end_ns = _int(span.get("endTimeUnixNano"))
@@ -437,12 +476,10 @@ def _otel_span(
             or _text(attrs.get("gen_ai.request.model")),
             "provider": _text(attrs.get("gen_ai.provider.name"))
             or _text(attrs.get("gen_ai.system")),
-            "request_id": _text(attrs.get("gen_ai.response.id")) or _text(span.get("spanId")),
+            "request_id": response_id or _text(span.get("spanId")),
             "latency_ms": latency,
             "success": not failed,
-            "tokens_in": _first_int(
-                attrs.get("gen_ai.usage.input_tokens"), attrs.get("gen_ai.usage.prompt_tokens")
-            ),
+            "tokens_in": tokens_in,
             "tokens_out": _first_int(
                 attrs.get("gen_ai.usage.output_tokens"),
                 attrs.get("gen_ai.usage.completion_tokens"),
