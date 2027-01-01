@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -208,6 +210,20 @@ class TestOutputOptions:
         _, _, first = _run(["summarize", "--input", str(logs)], capsys)
         _, _, second = _run(["summarize", "--input", str(logs)], capsys)
         assert first == second
+
+    def test_stdout_is_utf8_whatever_the_console_encoding(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Redirected stdout on Windows is cp1252 with CRLF; the report must not change."""
+        log, _, _ = _files(tmp_path, [_row("modèle"), _row("模型")])
+        raw = io.BytesIO()
+        console = io.TextIOWrapper(raw, encoding="cp1252", newline="\r\n")
+        monkeypatch.setattr(sys, "stdout", console)
+        out = tmp_path / "report.json"
+        assert main(["summarize", "--input", str(log), "--out", str(out)]) == EXIT_SUCCESS
+        console.flush()
+        assert raw.getvalue() == out.read_bytes()
+        assert "模型" in raw.getvalue().decode("utf-8")
 
     def test_out_must_be_json(self, tmp_path: Path) -> None:
         logs, _, _ = _files(tmp_path, [_row()])

@@ -27,6 +27,10 @@
   and a second span for the same response in one trace (a framework span
   around an SDK span) were each counted and priced again; they are now ignored
   as `duplicate_span` and `duplicate_response`.
+- Reports on stdout are UTF-8 with a plain newline on every platform, as
+  documented. With output redirected on Windows, a model or tier name outside
+  cp1252 failed the command (exit 2), and other reports differed in bytes from
+  the `--out` file.
 
 ## 1.0.0 - 2026-10-02
 

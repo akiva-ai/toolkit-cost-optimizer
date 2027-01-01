@@ -871,6 +871,16 @@ def _check_out_path(out: str | None) -> Path | None:
     return path
 
 
+def _write_stdout(text: str) -> None:
+    """Write a report as UTF-8 bytes: redirected stdout on Windows is cp1252 with CRLF."""
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is None:  # replaced by a text-only stream
+        sys.stdout.write(text)
+        return
+    sys.stdout.flush()
+    buffer.write(text.encode("utf-8"))
+
+
 def _emit(args: argparse.Namespace, envelope: dict[str, Any], legacy: dict[str, Any]) -> None:
     text = canonical_json(envelope)
     out_path: Path | None = getattr(args, "_out_path", None)
@@ -879,7 +889,7 @@ def _emit(args: argparse.Namespace, envelope: dict[str, Any], legacy: dict[str, 
     if getattr(args, "legacy_json", False):
         print(json.dumps(legacy, indent=2, sort_keys=True))
     else:
-        sys.stdout.write(text)
+        _write_stdout(text)
 
 
 def _error_report(
